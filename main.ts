@@ -35,11 +35,15 @@ const shipped = readFileSync(new URL("./entry.png", import.meta.url));
 
 // Work out what kind of image this is and how big it is in pixels.
 // For a PNG the size sits in the IHDR chunk: width at bytes 16..20 and
-// height at bytes 20..24. A JPEG is not expected here, so its size is
-// left unchecked beyond the magic bytes.
+// height at bytes 20..24, and a complete file ends with the IEND chunk.
+// For a JPEG the size sits in its first frame header (SOF0, SOF1 or
+// SOF2), found by walking the markers.
 function describe(buf) {
   if (buf.subarray(0, PNG_MAGIC.length).equals(PNG_MAGIC)) {
     if (buf.length < 24 || buf.toString("ascii", 12, 16) !== "IHDR") {
+      return { kind: "png-broken", width: 0, height: 0 };
+    }
+    if (!buf.subarray(buf.length - 12).equals(PNG_IEND)) {
       return { kind: "png-broken", width: 0, height: 0 };
     }
     return {
@@ -49,9 +53,50 @@ function describe(buf) {
     };
   }
   if (buf.subarray(0, JPEG_MAGIC.length).equals(JPEG_MAGIC)) {
-    return { kind: "jpeg", width: 0, height: 0 };
+    const size = jpegSize(buf);
+    return { kind: "jpeg", width: size.width, height: size.height };
   }
   return { kind: "unknown", width: 0, height: 0 };
+}
+
+// The last twelve bytes of a complete PNG are its IEND chunk: a zero
+// length, the letters IEND, and the fixed CRC AE 42 60 82. Without it
+// the file was cut off mid-write.
+const PNG_IEND = Buffer.from([
+  0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+]);
+
+// Walk a JPEG's markers until its first frame header (SOF0, SOF1 or
+// SOF2): after the two marker bytes and the two length bytes come one
+// byte of precision, then height (2 bytes) and width (2 bytes). Each
+// segment is skipped by its declared length; standalone markers (TEM,
+// RSTn, SOI, EOI) carry no length. Stop at the scan data (SOS) or at
+// anything that is not a marker, and report no size in that case.
+function jpegSize(buf) {
+  let i = 2; // past the SOI marker
+  while (i + 9 <= buf.length) {
+    if (buf[i] !== 0xff) return { width: 0, height: 0 };
+    const marker = buf[i + 1];
+    if (marker === 0xff) {
+      i += 1; // padding byte, the marker follows it
+      continue;
+    }
+    if (marker === 0xda) return { width: 0, height: 0 }; // SOS
+    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      return {
+        height: buf.readUInt16BE(i + 5),
+        width: buf.readUInt16BE(i + 7),
+      };
+    }
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd9)) {
+      i += 2;
+      continue;
+    }
+    const len = buf.readUInt16BE(i + 2);
+    if (len < 2) return { width: 0, height: 0 };
+    i += 2 + len;
+  }
+  return { width: 0, height: 0 };
 }
 
 const info = describe(shipped);
@@ -60,7 +105,7 @@ if (info.kind === "unknown") {
   problems.push("entry.png is neither a PNG nor a JPEG file");
 }
 if (info.kind === "png-broken") {
-  problems.push("entry.png is a PNG without a readable IHDR chunk");
+  problems.push("entry.png is a PNG with a broken header or a missing IEND trailer");
 }
 if (shipped.length > MAX_BYTES) {
   problems.push(
@@ -68,7 +113,7 @@ if (shipped.length > MAX_BYTES) {
   );
 }
 if (
-  info.kind === "png" &&
+  (info.kind === "png" || info.kind === "jpeg") &&
   (info.width > MAX_EDGE || info.height > MAX_EDGE)
 ) {
   problems.push(
@@ -92,7 +137,7 @@ if (!landed.equals(shipped)) {
 }
 
 const sizeText =
-  info.kind === "png" ? `${info.width}x${info.height} pixels` : info.kind;
+  info.width > 0 ? `${info.width}x${info.height} pixels` : info.kind;
 console.log(
   `wrote ${TARGET}: ${shipped.length} bytes, ${sizeText}, ` +
     `sha256 ${createHash("sha256").update(landed).digest("hex")}`,
